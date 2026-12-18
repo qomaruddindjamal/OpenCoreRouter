@@ -21,6 +21,8 @@ use asl_router_webcore::{
     HttpStatus,
 };
 
+pub mod routeros_assets;
+
 pub fn dispatch_static(
     req: &HttpRequest,
     out_buf: &mut [u8],
@@ -54,14 +56,143 @@ pub fn dispatch_static(
                 | "/telnet"
                 | "/traceroute"
         ) {
-        "/"
+        "/index.html"
     } else {
         req.path
     };
 
+    if path == "/index.html" {
+        for asset in routeros_assets::ROUTEROS_ASSETS.iter() {
+            if asset.path == "/index.html" {
+                return Some(serve_static(asset, req, out_buf));
+            }
+        }
+    }
     for asset in registry::ALL_ASSETS.iter() {
         if asset.path == path {
             return Some(serve_static(asset, req, out_buf));
+        }
+    }
+    for asset in routeros_assets::ROUTEROS_ASSETS.iter() {
+        if asset.path == path {
+            return Some(serve_static(asset, req, out_buf));
+        }
+    }
+    None
+}
+
+pub fn dispatch_static_stream(
+    req: &HttpRequest,
+    out_buf: &mut [u8],
+) -> Option<Result<(usize, &'static [u8]), &'static str>> {
+    let path = if req.path == "/"
+        || matches!(
+            req.path,
+            "/status"
+                | "/interfaces"
+                | "/firewall"
+                | "/nat"
+                | "/services"
+                | "/arp"
+                | "/serviceslist"
+                | "/dnsserver"
+                | "/gateway"
+                | "/dhcpserver"
+                | "/wireguard"
+                | "/vpn"
+                | "/xray"
+                | "/qos"
+                | "/wireless"
+                | "/olt"
+                | "/terminal"
+                | "/appearance"
+                | "/packages"
+                | "/usermanager"
+                | "/speedtest"
+                | "/telnet"
+                | "/traceroute"
+        ) {
+        "/index.html"
+    } else {
+        req.path
+    };
+
+    if path != "/index.html" {
+        for asset in registry::ALL_ASSETS.iter() {
+        if asset.path == path {
+            if asset.content.len() + HTTP_HEADER_BUDGET <= out_buf.len() {
+                return Some(serve_static(asset, req, out_buf).map(|n| (n, &[][..])));
+            }
+            let mut pos = 0usize;
+            let mut write_bytes = |b: &[u8]| -> bool {
+                if pos + b.len() > out_buf.len() {
+                    return false;
+                }
+                out_buf[pos..pos + b.len()].copy_from_slice(b);
+                pos += b.len();
+                true
+            };
+            let mut len_buf = [0u8; 20];
+            let mut n = asset.content.len();
+            let mut li = len_buf.len();
+            if n == 0 {
+                li -= 1;
+                len_buf[li] = b'0';
+            } else {
+                while n > 0 {
+                    li -= 1;
+                    len_buf[li] = b'0' + (n % 10) as u8;
+                    n /= 10;
+                }
+            }
+            let ok = write_bytes(b"HTTP/1.1 200 OK\r\nContent-Type: ")
+                && write_bytes(asset.content_type.as_bytes())
+                && write_bytes(b"\r\nContent-Length: ")
+                && write_bytes(&len_buf[li..])
+                && write_bytes(b"\r\nConnection: close\r\n\r\n");
+            if !ok {
+                return Some(Err("header_overflow"));
+            }
+            return Some(Ok((pos, asset.content)));
+        }
+    }
+    }
+    for asset in routeros_assets::ROUTEROS_ASSETS.iter() {
+        if asset.path == path {
+            if asset.content.len() + HTTP_HEADER_BUDGET <= out_buf.len() {
+                return Some(serve_static(asset, req, out_buf).map(|n| (n, &[][..])));
+            }
+            let mut pos = 0usize;
+            let mut write_bytes = |b: &[u8]| -> bool {
+                if pos + b.len() > out_buf.len() {
+                    return false;
+                }
+                out_buf[pos..pos + b.len()].copy_from_slice(b);
+                pos += b.len();
+                true
+            };
+            let mut len_buf = [0u8; 20];
+            let mut n = asset.content.len();
+            let mut li = len_buf.len();
+            if n == 0 {
+                li -= 1;
+                len_buf[li] = b'0';
+            } else {
+                while n > 0 {
+                    li -= 1;
+                    len_buf[li] = b'0' + (n % 10) as u8;
+                    n /= 10;
+                }
+            }
+            let ok = write_bytes(b"HTTP/1.1 200 OK\r\nContent-Type: ")
+                && write_bytes(asset.content_type.as_bytes())
+                && write_bytes(b"\r\nContent-Length: ")
+                && write_bytes(&len_buf[li..])
+                && write_bytes(b"\r\nConnection: close\r\n\r\n");
+            if !ok {
+                return Some(Err("header_overflow"));
+            }
+            return Some(Ok((pos, asset.content)));
         }
     }
     None
@@ -81,7 +212,7 @@ pub const WEB_SESSIONS: usize = 8;
 pub const WEB_REQ_MAX: usize = 2048;
 /// Batas bytes respons yang dibangun per sesi. Harus menampung aset embedded
 /// terbesar (parsial view / CSS) + header HTTP; lihat gerbang konstan di bawah.
-pub const WEB_RESP_MAX: usize = 8192;
+pub const WEB_RESP_MAX: usize = 9216;
 /// Window size yang kita iklankan ke peer.
 pub const WEB_ANNOUNCED_WINDOW: u16 = 32768;
 /// Panjang frame Ethernet minimum tanpa FCS. Frame lebih pendek dipadding agar
@@ -108,10 +239,9 @@ const fn largest_asset_len() -> usize {
 /// Budget header HTTP terburuk (status line + Security/ETag/Length/CType).
 const HTTP_HEADER_BUDGET: usize = 256;
 
-// Gerbang build: aset yang terlalu besar untuk buffer respons dulu membuat
-// kernel menjawab 500 pada /js/status.js di hardware nyata. Sekarang ukuran
-// yang tidak muat gagal kompilasi, bukan gagal di wire.
-const _: () = assert!(largest_asset_len() + HTTP_HEADER_BUDGET <= WEB_RESP_MAX);
+// Gerbang build: header HTTP harus muat di WEB_RESP_MAX; body aset statis
+// dikirim langsung via zero-copy streaming dari `&'static [u8]`.
+const _: () = assert!(HTTP_HEADER_BUDGET <= WEB_RESP_MAX);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WebSession {
@@ -137,6 +267,8 @@ pub struct WebSession {
     pub req_len: usize,
     pub resp_len: usize,
     pub resp_sent: usize,
+    pub stream_body: &'static [u8],
+    pub stream_sent: usize,
     pub fin_sent: bool,
     /// Sesi sudah punya respons (mencegah dispatch dua kali).
     pub responded: bool,
@@ -160,6 +292,8 @@ impl WebSession {
             req_len: 0,
             resp_len: 0,
             resp_sent: 0,
+            stream_body: &[],
+            stream_sent: 0,
             fin_sent: false,
             responded: false,
             hold_ticks: 0,
@@ -270,6 +404,20 @@ impl TcpWebServer {
             if self.sessions[i].state == TcpSocketState::Closed {
                 return Some(i);
             }
+        }
+        // Early reclamation: if all 8 slots are busy, reclaim the oldest FinWait slot.
+        let mut best: Option<(usize, u32)> = None;
+        for i in 0..WEB_SESSIONS {
+            if self.sessions[i].state == TcpSocketState::FinWait {
+                let ticks = self.sessions[i].hold_ticks;
+                if best.map_or(true, |(_, bt)| ticks >= bt) {
+                    best = Some((i, ticks));
+                }
+            }
+        }
+        if let Some((idx, _)) = best {
+            self.sessions[idx] = WebSession::closed();
+            return Some(idx);
         }
         None
     }
@@ -485,12 +633,14 @@ impl TcpWebServer {
         }
 
         // Kirim respons sepanjang window peer.
-        if s.resp_len > s.resp_sent {
+        if s.resp_len > s.resp_sent || s.stream_body.len() > s.stream_sent {
             self.flush_data(slot, &mut s, scratch, tx);
         }
 
         // Respons ter-ACK penuh -> tutup sisi kita (Connection: close).
-        let tx_done = s.resp_sent == s.resp_len && s.snd_una == s.snd_nxt;
+        let tx_done = s.resp_sent == s.resp_len
+            && s.stream_sent == s.stream_body.len()
+            && s.snd_una == s.snd_nxt;
         if !s.fin_sent && !fin_peer && s.responded && (tx_done || s.resp_len == 0) {
             s.fin_sent = true;
             s.state = TcpSocketState::FinWait;
@@ -533,13 +683,14 @@ impl TcpWebServer {
             if s.local_ip != local_ip {
                 continue;
             }
-            if s.resp_len > s.resp_sent {
+            if s.resp_len > s.resp_sent || s.stream_body.len() > s.stream_sent {
                 self.flush_data(i, &mut s, scratch, tx);
             }
             if s.state == TcpSocketState::Established
                 && s.responded
                 && s.resp_len > 0
                 && s.resp_sent == s.resp_len
+                && s.stream_sent == s.stream_body.len()
                 && s.snd_una == s.snd_nxt
                 && !s.fin_sent
             {
@@ -631,17 +782,25 @@ impl TcpWebServer {
         tx: &mut dyn FnMut(&[u8]) -> Result<(), &'static str>,
     ) {
         let mut guard = 0u32;
-        while s.resp_sent < s.resp_len && guard < 8 {
+        while (s.resp_sent < s.resp_len || s.stream_sent < s.stream_body.len()) && guard < 8 {
             guard += 1;
             let outstanding = s.snd_nxt.wrapping_sub(s.snd_una) as usize;
             let allowed = (s.peer_window as usize).saturating_sub(outstanding);
-            let remaining = s.resp_len - s.resp_sent;
+            let (payload_slice, is_header) = if s.resp_sent < s.resp_len {
+                (&self.resp[slot][s.resp_sent..s.resp_len], true)
+            } else {
+                (&s.stream_body[s.stream_sent..], false)
+            };
+            let remaining = payload_slice.len();
             let chunk = remaining.min(TCP_MAX_PAYLOAD).min(allowed);
             if chunk == 0 {
                 break; // window tertutup: tunggu ACK berikutnya
             }
-            let start = s.resp_sent;
-            let last = start + chunk == s.resp_len;
+            let last = if is_header {
+                s.resp_sent + chunk == s.resp_len && s.stream_body.is_empty()
+            } else {
+                s.stream_sent + chunk == s.stream_body.len()
+            };
             let flags = TCP_FLAG_ACK | if last { TCP_FLAG_PSH } else { 0 };
             let seq = s.snd_nxt;
             let built = build_tcp_frame(
@@ -655,7 +814,7 @@ impl TcpWebServer {
                 s.rcv_nxt,
                 flags,
                 WEB_ANNOUNCED_WINDOW,
-                &self.resp[slot][start..start + chunk],
+                &payload_slice[..chunk],
                 scratch,
             );
             match built {
@@ -667,7 +826,11 @@ impl TcpWebServer {
                     self.stats.segments_sent += 1;
                     self.stats.bytes_sent += n as u32;
                     s.snd_nxt = s.snd_nxt.wrapping_add(chunk as u32);
-                    s.resp_sent += chunk;
+                    if is_header {
+                        s.resp_sent += chunk;
+                    } else {
+                        s.stream_sent += chunk;
+                    }
                 }
                 Err(_) => {
                     self.stats.tx_failures += 1;
@@ -688,6 +851,63 @@ impl TcpWebServer {
     ) {
         let raw_len = s.req_len;
         let parsed = HttpRequest::parse(&self.req[slot][..raw_len]);
+        if let Ok(ref r) = parsed {
+            if r.method == HttpMethod::Post {
+                log("[BODY-DIAG] post raw_len=");
+                let mut tmp = [0u8; 16];
+                let mut n = raw_len;
+                let mut idx = 0;
+                if n == 0 {
+                    tmp[0] = b'0';
+                    idx = 1;
+                } else {
+                    while n > 0 && idx < tmp.len() {
+                        tmp[idx] = b'0' + (n % 10) as u8;
+                        n /= 10;
+                        idx += 1;
+                    }
+                    tmp[..idx].reverse();
+                }
+                if let Ok(s_len) = core::str::from_utf8(&tmp[..idx]) {
+                    log(s_len);
+                }
+                log(" cl=");
+                let mut cl = r.content_length;
+                idx = 0;
+                if cl == 0 {
+                    tmp[0] = b'0';
+                    idx = 1;
+                } else {
+                    while cl > 0 && idx < tmp.len() {
+                        tmp[idx] = b'0' + (cl % 10) as u8;
+                        cl /= 10;
+                        idx += 1;
+                    }
+                    tmp[..idx].reverse();
+                }
+                if let Ok(s_cl) = core::str::from_utf8(&tmp[..idx]) {
+                    log(s_cl);
+                }
+                log(" body_len=");
+                let mut bl = r.body.len();
+                idx = 0;
+                if bl == 0 {
+                    tmp[0] = b'0';
+                    idx = 1;
+                } else {
+                    while bl > 0 && idx < tmp.len() {
+                        tmp[idx] = b'0' + (bl % 10) as u8;
+                        bl /= 10;
+                        idx += 1;
+                    }
+                    tmp[..idx].reverse();
+                }
+                if let Ok(s_bl) = core::str::from_utf8(&tmp[..idx]) {
+                    log(s_bl);
+                }
+                log("\r\n");
+            }
+        }
         let out = &mut self.resp[slot];
         match parsed {
             Err(err) => {
@@ -735,9 +955,12 @@ impl TcpWebServer {
                 // role admin untuk manajemen akun).
                 let post_target_ok = is_post
                     && (req.path.starts_with("/api/v1/interfaces/")
+                        || req.path.starts_with("/api/v1/wireguard/")
                         || req.path == "/api/v1/power"
                         || req.path == "/api/v1/auth/login"
                         || req.path == "/api/v1/auth/logout"
+                        || req.path == "/api/v1/auth/change-password"
+                        || req.path == "/api/v1/auth/recovery"
                         || req.path == "/api/v1/auth/users");
                 if (req.method != HttpMethod::Get && !is_head && !post_target_ok)
                     || (is_post && !post_target_ok)
@@ -790,12 +1013,12 @@ impl TcpWebServer {
                         }
                     }
                 } else {
-                    match dispatch_static(&req, out) {
-                        Some(Ok(n)) => {
-                            // Aset yang validatornya cocok dijawab 304 lewat jalur
-                            // `Ok` yang sama; status dibaca dari baris status respons.
+                    match dispatch_static_stream(&req, out) {
+                        Some(Ok((n, stream_body))) => {
                             let st = response_status(&out[..n]);
                             s.resp_len = n;
+                            s.stream_body = stream_body;
+                            s.stream_sent = 0;
                             self.last_status = st;
                         }
                         Some(Err(_)) => {
@@ -1138,7 +1361,10 @@ mod tests {
         // Gerbang runtime: setiap aset harus terlayani penuh pada buffer
         // sebesar WEB_RESP_MAX. Gerbang konstan di modul sudah menahan
         // kompilasi; uji ini memastikan path dispatch benar-benar memuatnya.
-        for asset in registry::ALL_ASSETS.iter() {
+        for asset in registry::ALL_ASSETS
+        .iter()
+        .chain(routeros_assets::ROUTEROS_ASSETS.iter())
+    {
             // Katalog crate ini no_std: permintaan disusun di buffer stack,
             // bukan lewat `format!`/alokasi.
             let mut raw = [0u8; 96];

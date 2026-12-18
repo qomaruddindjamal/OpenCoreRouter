@@ -5352,8 +5352,8 @@ if (document.readyState === 'loading') {
     logoutInFlight = true;
     var tok = getAuthToken();
     try {
-      if (window.sessionStorage) { sessionStorage.removeItem('ocr_token'); sessionStorage.removeItem('token'); }
-      if (window.localStorage) { localStorage.removeItem('ocr_token'); localStorage.removeItem('token'); localStorage.removeItem('mitrautama_active_view'); }
+      if (window.sessionStorage) { sessionStorage.removeItem('rinjani-session-token'); sessionStorage.removeItem('ocr_token'); sessionStorage.removeItem('token'); }
+      if (window.localStorage) { localStorage.removeItem('rinjani-session-token'); localStorage.removeItem('ocr_token'); localStorage.removeItem('token'); localStorage.removeItem('mitrautama_active_view'); }
     } catch (e) {}
     window.__ochdLastState = null;
     var opts = { method: 'POST', credentials: 'same-origin' };
@@ -5382,8 +5382,8 @@ if (document.readyState === 'loading') {
 
   function getAuthToken() {
     try {
-      return (window.sessionStorage && (sessionStorage.getItem('ocr_token') || sessionStorage.getItem('token'))) ||
-             (window.localStorage && (localStorage.getItem('ocr_token') || localStorage.getItem('token'))) || '';
+      return (window.sessionStorage && (sessionStorage.getItem('rinjani-session-token') || sessionStorage.getItem('ocr_token') || sessionStorage.getItem('token'))) ||
+             (window.localStorage && (localStorage.getItem('rinjani-session-token') || localStorage.getItem('ocr_token') || localStorage.getItem('token'))) || '';
     } catch (e) { return ''; }
   }
 
