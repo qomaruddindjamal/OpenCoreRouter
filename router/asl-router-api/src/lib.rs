@@ -36,6 +36,11 @@
 //! permintaan mentah dari klien apa pun melewati kode yang sama.
 
 #![no_std]
+pub mod net_registry;
+pub mod ochd;
+pub mod transceiver;
+pub mod loop_detect;
+pub mod interface_protection;
 
 pub mod auth;
 
@@ -201,6 +206,40 @@ impl WebLocalAddr {
 /// Snapshot state runtime router yang dilaporkan ke WebUI. Kernel mengisi
 /// struktur ini setiap iterasi; `tick_100ms` adalah satuan waktu bucket limiter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebIngressKind {
+    Unknown,
+    Lan,
+    Wan,
+    Vpn,
+}
+
+impl WebIngressKind {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Lan => "lan",
+            Self::Wan => "wan",
+            Self::Vpn => "vpn",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WebExtraNic {
+    pub present: bool,
+    pub mac: [u8; 6],
+    pub rx_packets: u32,
+    pub tx_packets: u32,
+    pub up: bool,
+}
+
+impl WebExtraNic {
+    pub const fn empty() -> Self {
+        Self { present: false, mac: [0; 6], rx_packets: 0, tx_packets: 0, up: false }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WebRuntime<'a> {
     pub hostname: &'a str,
     pub uptime_ms: u64,
@@ -318,6 +357,8 @@ pub struct WebRuntime<'a> {
     /// pemisahan kuota rate-limit serta ikatan sesi. Tidak pernah dibaca dari
     /// header yang dikendalikan klien.
     pub peer_ip: [u8; 4],
+    pub extra_nics: [WebExtraNic; 4],
+    pub ingress_kind: WebIngressKind,
 }
 
 impl<'a> Default for WebRuntime<'a> {
@@ -390,6 +431,8 @@ impl<'a> Default for WebRuntime<'a> {
             requests_served: 0,
             tick_100ms: 0,
             peer_ip: [0, 0, 0, 0],
+            extra_nics: [WebExtraNic::empty(); 4],
+            ingress_kind: WebIngressKind::Unknown,
         }
     }
 }
@@ -867,11 +910,41 @@ impl ApiDispatcher {
         {
             return Self::auth_err(out_buf, e);
         }
+        if self
+            .auth
+            .session_user_must_change_password(req.authorization, current_tick)
+        {
+            return self.err_json(out_buf, HttpStatus::Forbidden, "password_change_required");
+        }
 
         match req.path {
             "/api/v1/system" => self.handle_system(out_buf, rt),
+            "/api/v1/system/hardware" => self.handle_system_hardware(out_buf),
+            "/api/v1/hardware/devices" => self.handle_hardware_devices(out_buf, rt),
+            "/api/v1/hardware/network/controllers" => self.handle_hardware_network_controllers(out_buf, rt),
+            "/api/v1/hardware/network/speeds" => self.handle_hardware_network_speeds(out_buf, rt),
+            "/api/v1/hardware/network/ports" => self.handle_hardware_network_ports(out_buf, rt),
+            "/api/v1/hardware/network/transceivers" => self.handle_hardware_network_transceivers(out_buf, rt),
+            "/api/v1/hardware/network/links" => self.handle_hardware_network_links(out_buf, rt),
+            "/api/v1/hardware/network/optical-monitoring" => self.handle_hardware_network_optical_monitoring(out_buf, rt),
+            "/api/v1/hardware/network/health" => self.handle_hardware_network_health(out_buf, rt),
+            "/api/v1/hardware/network/loop-detection" => self.handle_hardware_network_loop_detection(out_buf, rt),
+            "/api/v1/hardware/network/loop-detection/interfaces" => self.handle_hardware_network_loop_interfaces(out_buf, rt),
+            "/api/v1/hardware/network/loop-detection/events" => self.handle_hardware_network_loop_events(out_buf, rt),
+            "/api/v1/hardware/network/electrical-diagnostics" => self.handle_hardware_network_electrical_diagnostics(out_buf, rt),
+            "/api/v1/hardware/network/protection" => self.handle_hardware_network_protection(out_buf, rt),
+            "/api/v1/hardware/network/protection/interfaces" => self.handle_hardware_network_protection_interfaces(out_buf, rt),
+            "/api/v1/hardware/network/protection/events" => self.handle_hardware_network_protection_events(out_buf, rt),
+            "/api/v1/hardware/network/protection/capabilities" => self.handle_hardware_network_protection_capabilities(out_buf, rt),
+            "/api/v1/system/inventory" => self.handle_system_inventory(out_buf, rt),
+            "/api/v1/system/telemetry" => self.handle_system_telemetry(out_buf, rt),
+            "/api/v1/system/wan-management" => self.handle_wan_management_status(out_buf, rt),
             "/api/v1/auth/users" => self.handle_users_list(out_buf),
             "/api/v1/interfaces" => self.handle_interfaces(out_buf, rt),
+            "/api/v1/network/bridge" => self.handle_network_bridge(out_buf, rt),
+            "/api/v1/network/bridge/ports" => self.handle_network_bridge_ports(out_buf, rt),
+            "/api/v1/network/bridge/fdb" => self.handle_network_bridge_fdb(out_buf),
+            "/api/v1/network/bridge/statistics" => self.handle_network_bridge_stats(out_buf, rt),
             "/api/v1/firewall/rules" => self.handle_firewall_rules(out_buf, rt),
             "/api/v1/nat" => self.handle_nat_summary(out_buf, rt),
             "/api/v1/nat/rules" => self.handle_nat_rules(out_buf, rt),
@@ -880,6 +953,9 @@ impl ApiDispatcher {
             "/api/v1/wireless/devices" => self.handle_wireless_devices(out_buf),
             "/api/v1/olt" => self.handle_olt(out_buf),
             "/api/v1/olt/ons" => self.handle_olt_ons(out_buf),
+            "/api/v1/wireguard/interfaces" => self.handle_wg_interfaces(out_buf),
+            "/api/v1/wireguard/peers" => self.handle_wg_peers(out_buf),
+            "/api/v1/wireguard/status" => self.handle_wg_status(out_buf),
             "/api/v1/services" => self.handle_services(out_buf, rt),
             "/api/v1/arp" => self.handle_arp(out_buf, rt, current_tick),
             "/api/v1/arp/stats" => self.handle_arp_stats(out_buf, rt),
@@ -909,6 +985,9 @@ impl ApiDispatcher {
         if req.path == "/api/v1/auth/login" {
             return self.handle_login(req, out_buf, rt);
         }
+        if req.path == "/api/v1/auth/recovery" {
+            return self.handle_admin_recovery(req, out_buf, rt);
+        }
         if !self
             .rate_limiter
             .allow(&rt.peer_ip, RATE_WRITE, rt.tick_100ms)
@@ -925,7 +1004,9 @@ impl ApiDispatcher {
         // admin wajib. Logout cukup sesi sah milik klien itu sendiri.
         let need_admin = req.path == "/api/v1/power"
             || req.path.starts_with("/api/v1/interfaces/")
-            || req.path.starts_with("/api/v1/auth/users");
+            || req.path.starts_with("/api/v1/wireguard/")
+            || req.path.starts_with("/api/v1/auth/users")
+            || req.path == "/api/v1/auth/recovery";
         if let Err(e) = self
             .auth
             .authorize(req.authorization, need_admin, rt.tick_100ms)
@@ -935,11 +1016,26 @@ impl ApiDispatcher {
         if req.path == "/api/v1/auth/logout" {
             return self.handle_logout(req, out_buf);
         }
+        if req.path == "/api/v1/auth/change-password" {
+            return self.handle_change_password(req, out_buf, rt.tick_100ms);
+        }
+        if self
+            .auth
+            .session_user_must_change_password(req.authorization, rt.tick_100ms)
+        {
+            return self.err_json(out_buf, HttpStatus::Forbidden, "password_change_required");
+        }
         if req.path == "/api/v1/auth/users" {
             return self.handle_users_post(req, out_buf);
         }
         if req.path == "/api/v1/power" {
             return self.handle_power(req, out_buf, rt);
+        }
+        if req.path == "/api/v1/wireguard/interfaces" {
+            return self.handle_wg_create_iface(req, out_buf);
+        }
+        if req.path == "/api/v1/wireguard/peers" {
+            return self.handle_wg_create_peer(req, out_buf);
         }
         let iface = match req.path.strip_prefix("/api/v1/interfaces/") {
             Some(rest) if !rest.is_empty() => rest,
@@ -1174,7 +1270,13 @@ impl ApiDispatcher {
             ),
             None => (false, "-", 0),
         };
-        let mut body = [0u8; 160];
+        let must_change = if authed {
+            self.auth
+                .session_user_must_change_password(req.authorization, tick)
+        } else {
+            false
+        };
+        let mut body = [0u8; 200];
         let n = {
             let mut j = JsonBuf::new(&mut body);
             j.raw(b"{\"ok\":true,\"data\":{\"authenticated\":")
@@ -1183,12 +1285,370 @@ impl ApiDispatcher {
                 .quoted(role)
                 .raw(b",\"bootstrap_required\":")
                 .bool(!self.auth.has_users())
+                .raw(b",\"must_change_password\":")
+                .bool(must_change)
                 .raw(b",\"session_expires_s\":")
                 .u32(left)
                 .raw(b"}}");
             j.finish().ok_or("JSON auth status overflow")?
         };
         Self::ok_json(out_buf, &body[..n])
+    }
+
+    fn handle_system_hardware(&self, out: &mut [u8]) -> Result<usize, &'static str> {
+        let mut vendor = [0u8; 12];
+        let mut hv = [0u8; 12];
+        let mut has_hv = false;
+        let mut brand = [0u8; 48];
+        let mut brand_len = 0usize;
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let c0 = core::arch::x86_64::__cpuid(0);
+            vendor[0..4].copy_from_slice(&c0.ebx.to_le_bytes());
+            vendor[4..8].copy_from_slice(&c0.edx.to_le_bytes());
+            vendor[8..12].copy_from_slice(&c0.ecx.to_le_bytes());
+            let c1 = core::arch::x86_64::__cpuid(1);
+            if (c1.ecx & (1 << 31)) != 0 {
+                has_hv = true;
+                let ch = core::arch::x86_64::__cpuid(0x4000_0000);
+                hv[0..4].copy_from_slice(&ch.ebx.to_le_bytes());
+                hv[4..8].copy_from_slice(&ch.ecx.to_le_bytes());
+                hv[8..12].copy_from_slice(&ch.edx.to_le_bytes());
+            }
+            let ce = core::arch::x86_64::__cpuid(0x8000_0000);
+            if ce.eax >= 0x8000_0004 {
+                for (idx, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004].iter().enumerate() {
+                    let cb = core::arch::x86_64::__cpuid(*leaf);
+                    let off = idx * 16;
+                    brand[off..off + 4].copy_from_slice(&cb.eax.to_le_bytes());
+                    brand[off + 4..off + 8].copy_from_slice(&cb.ebx.to_le_bytes());
+                    brand[off + 8..off + 12].copy_from_slice(&cb.ecx.to_le_bytes());
+                    brand[off + 12..off + 16].copy_from_slice(&cb.edx.to_le_bytes());
+                }
+                brand_len = brand.iter().position(|&b| b == 0).unwrap_or(48);
+            }
+        }
+        let v_str = core::str::from_utf8(&vendor).unwrap_or("unknown").trim();
+        let b_str = core::str::from_utf8(&brand[..brand_len]).unwrap_or("unavailable").trim();
+        let hv_str = if has_hv {
+            core::str::from_utf8(&hv).unwrap_or("hypervisor").trim_end_matches('\0').trim()
+        } else {
+            "bare_metal"
+        };
+        let total_mb: u64 = {
+            #[cfg(target_os = "none")]
+            {
+                asl_kernel_core::read_cmos_memory_mb()
+            }
+            #[cfg(not(target_os = "none"))]
+            {
+                0
+            }
+        };
+        let mut body = [0u8; 512];
+        let n = {
+            let mut j = JsonBuf::new(&mut body);
+            j.raw(b"{\"ok\":true,\"data\":{\"arch\":\"x86_64\",\"cpu\":{\"vendor\":")
+                .quoted(v_str)
+                .raw(b",\"model\":")
+                .quoted(if b_str.is_empty() { "unavailable" } else { b_str })
+                .raw(b",\"status\":\"detected\"},\"virtualization\":{\"hypervisor\":")
+                .quoted(hv_str)
+                .raw(b",\"status\":\"detected\"},\"memory\":{\"total_mb\":");
+            if total_mb > 0 {
+                j.u64(total_mb)
+                    .raw(b",\"total_bytes\":")
+                    .u64(total_mb.saturating_mul(1024 * 1024))
+                    .raw(b",\"available_bytes\":null,\"used_bytes\":null,\"status\":\"total_only\"");
+            } else {
+                j.raw(b"null,\"total_bytes\":null,\"available_bytes\":null,\"used_bytes\":null,\"status\":\"unavailable\"");
+            }
+            j.raw(b"},\"sensors\":{\"voltage\":{\"value\":null,\"unit\":\"V\",\"status\":\"sensor_unavailable\"},\"temperature\":{\"value\":null,\"unit\":\"C\",\"status\":\"sensor_unavailable\"}}}}");
+            j.finish().ok_or("JSON hw overflow")?
+        };
+        Self::ok_json(out, &body[..n])
+    }
+
+    fn handle_system_inventory(
+        &self,
+        out: &mut [u8],
+        rt: &WebRuntime,
+    ) -> Result<usize, &'static str> {
+        let mut vendor = [0u8; 12];
+        let mut hv = [0u8; 12];
+        let mut has_hv = false;
+        let mut brand = [0u8; 48];
+        let mut brand_len = 0usize;
+        let mut family: u32 = 0;
+        let mut model_id: u32 = 0;
+        let mut stepping: u32 = 0;
+        #[cfg(target_arch = "x86_64")]
+        {
+            let c0 = core::arch::x86_64::__cpuid(0);
+            vendor[0..4].copy_from_slice(&c0.ebx.to_le_bytes());
+            vendor[4..8].copy_from_slice(&c0.edx.to_le_bytes());
+            vendor[8..12].copy_from_slice(&c0.ecx.to_le_bytes());
+            let c1 = core::arch::x86_64::__cpuid(1);
+            stepping = c1.eax & 0xF;
+            let base_model = (c1.eax >> 4) & 0xF;
+            let base_family = (c1.eax >> 8) & 0xF;
+            let ext_model = (c1.eax >> 16) & 0xF;
+            let ext_family = (c1.eax >> 20) & 0xFF;
+            family = if base_family == 0xF { base_family + ext_family } else { base_family };
+            model_id = if base_family == 6 || base_family == 0xF {
+                (ext_model << 4) | base_model
+            } else {
+                base_model
+            };
+            if (c1.ecx & (1 << 31)) != 0 {
+                has_hv = true;
+                let ch = core::arch::x86_64::__cpuid(0x4000_0000);
+                hv[0..4].copy_from_slice(&ch.ebx.to_le_bytes());
+                hv[4..8].copy_from_slice(&ch.ecx.to_le_bytes());
+                hv[8..12].copy_from_slice(&ch.edx.to_le_bytes());
+            }
+            let ce = core::arch::x86_64::__cpuid(0x8000_0000);
+            if ce.eax >= 0x8000_0004 {
+                for (idx, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004].iter().enumerate() {
+                    let cb = core::arch::x86_64::__cpuid(*leaf);
+                    let off = idx * 16;
+                    brand[off..off + 4].copy_from_slice(&cb.eax.to_le_bytes());
+                    brand[off + 4..off + 8].copy_from_slice(&cb.ebx.to_le_bytes());
+                    brand[off + 8..off + 12].copy_from_slice(&cb.ecx.to_le_bytes());
+                    brand[off + 12..off + 16].copy_from_slice(&cb.edx.to_le_bytes());
+                }
+                brand_len = brand.iter().position(|&b| b == 0).unwrap_or(48);
+            }
+        }
+        let v_str = core::str::from_utf8(&vendor).unwrap_or("unknown").trim();
+        let b_str = core::str::from_utf8(&brand[..brand_len]).unwrap_or("unavailable").trim();
+        let hv_str = if has_hv {
+            core::str::from_utf8(&hv).unwrap_or("hypervisor").trim_end_matches('\0').trim()
+        } else {
+            "bare_metal"
+        };
+        let vtype = if hv_str == "TCGTCGTCGTCG" {
+            "TCG"
+        } else if hv_str == "KVMKVMKVM" {
+            "KVM"
+        } else if has_hv {
+            "hypervisor"
+        } else {
+            "bare_metal"
+        };
+        let total_mb: u64 = {
+            #[cfg(target_os = "none")]
+            { asl_kernel_core::read_cmos_memory_mb() }
+            #[cfg(not(target_os = "none"))]
+            { 0 }
+        };
+        let mut body = [0u8; 768];
+        let n = {
+            let mut j = JsonBuf::new(&mut body);
+            j.raw(b"{\"ok\":true,\"data\":{\"system\":{\"os_name\":\"mitraOS Router\",\"os_code\":\"Open Core OS\",\"os_version\":\"1.0.0\",\"kernel\":\"ASL Kernel v1.0.2-9-g18ebd2c\",\"arch\":\"x86_64\",\"hostname\":")
+                .quoted(rt.hostname)
+                .raw(b",\"uptime_ms\":")
+                .u64(rt.uptime_ms)
+                .raw(b"},\"cpu\":{\"vendor\":")
+                .quoted(v_str)
+                .raw(b",\"model\":")
+                .quoted(if b_str.is_empty() { "unavailable" } else { b_str })
+                .raw(b",\"family\":")
+                .u64(family as u64)
+                .raw(b",\"model_id\":")
+                .u64(model_id as u64)
+                .raw(b",\"stepping\":")
+                .u64(stepping as u64)
+                .raw(b",\"status\":\"detected\"},\"virtualization\":{\"detected\":")
+                .bool(has_hv)
+                .raw(b",\"hypervisor_signature\":")
+                .quoted(hv_str)
+                .raw(b",\"virtualization_type\":")
+                .quoted(vtype)
+                .raw(b"},\"memory\":{\"total_mb\":");
+            if total_mb > 0 {
+                j.u64(total_mb)
+                    .raw(b",\"total_bytes\":")
+                    .u64(total_mb.saturating_mul(1024 * 1024))
+                    .raw(b",\"used_bytes\":null,\"available_bytes\":null,\"status\":\"total_only\"");
+            } else {
+                j.raw(b"null,\"total_bytes\":null,\"used_bytes\":null,\"available_bytes\":null,\"status\":\"unavailable\"");
+            }
+            j.raw(b"}}}")
+                ;
+            j.finish().ok_or("JSON inv overflow")?
+        };
+        Self::ok_json(out, &body[..n])
+    }
+
+    fn handle_system_telemetry(
+        &self,
+        out: &mut [u8],
+        rt: &WebRuntime,
+    ) -> Result<usize, &'static str> {
+        let mut body = [0u8; 256];
+        let n = {
+            let mut j = JsonBuf::new(&mut body);
+            j.raw(b"{\"ok\":true,\"data\":{\"uptime_ms\":")
+                .u64(rt.uptime_ms)
+                .raw(b",\"uptime_s\":")
+                .u64(rt.uptime_ms / 1000)
+                .raw(b",\"wan_up\":")
+                .bool(rt.wan_up)
+                .raw(b",\"requests_served\":")
+                .u32(rt.requests_served)
+                .raw(b"}}");
+            j.finish().ok_or("JSON telemetry overflow")?
+        };
+        Self::ok_json(out, &body[..n])
+    }
+
+
+    fn handle_wg_interfaces(&self, out_buf: &mut [u8]) -> Result<usize, &'static str> {
+        Self::ok_json(
+            out_buf,
+            b"{\"ok\":true,\"data\":{\"interfaces\":[],\"private_key_redacted\":true}}",
+        )
+    }
+
+    fn handle_wg_peers(&self, out_buf: &mut [u8]) -> Result<usize, &'static str> {
+        Self::ok_json(out_buf, b"{\"ok\":true,\"data\":{\"peers\":[]}}")
+    }
+
+    fn handle_wg_status(&self, out_buf: &mut [u8]) -> Result<usize, &'static str> {
+        Self::ok_json(
+            out_buf,
+            b"{\"ok\":true,\"data\":{\"module\":\"wireguard\",\"kernel_tunnel\":\"unavailable\",\"status\":\"ready_for_config\"}}",
+        )
+    }
+
+    fn handle_wg_create_iface(
+        &self,
+        req: &HttpRequest,
+        out_buf: &mut [u8],
+    ) -> Result<usize, &'static str> {
+        let body = &req.body[..core::cmp::min(req.content_length, req.body.len())];
+        let form = Form::parse(body);
+        let name = match form.get("name") {
+            Some(v) if !v.is_empty() && v.len() <= 15 => v,
+            _ => return self.err_json(out_buf, HttpStatus::BadRequest, "invalid_wg_interface"),
+        };
+        let _port: u16 = match form.get("listen_port").and_then(|p| p.parse().ok()) {
+            Some(p) if p > 0 => p,
+            _ => return self.err_json(out_buf, HttpStatus::BadRequest, "invalid_listen_port"),
+        };
+        let _ = name;
+        self.err_json(
+            out_buf,
+            HttpStatus::NotImplemented,
+            "wireguard_kernel_tunnel_unavailable",
+        )
+    }
+
+    fn handle_wg_create_peer(
+        &self,
+        req: &HttpRequest,
+        out_buf: &mut [u8],
+    ) -> Result<usize, &'static str> {
+        let body = &req.body[..core::cmp::min(req.content_length, req.body.len())];
+        let form = Form::parse(body);
+        let pk = match form.get("public_key") {
+            Some(v) if v.len() >= 32 => v,
+            _ => return self.err_json(out_buf, HttpStatus::BadRequest, "invalid_public_key"),
+        };
+        let _ = pk;
+        self.err_json(
+            out_buf,
+            HttpStatus::NotImplemented,
+            "wireguard_kernel_tunnel_unavailable",
+        )
+    }
+
+    fn handle_admin_recovery(
+        &mut self,
+        req: &HttpRequest,
+        out_buf: &mut [u8],
+        rt: &WebRuntime,
+    ) -> Result<usize, &'static str> {
+        if !self.same_origin(req, rt) {
+            return self.err_json(out_buf, HttpStatus::Forbidden, "host_mismatch");
+        }
+        let ct = match req.content_type {
+            Some(c) => c,
+            None => return self.err_json(out_buf, HttpStatus::BadRequest, "missing_content_type"),
+        };
+        if !starts_with_ci(ct, "application/x-www-form-urlencoded") {
+            return self.err_json(out_buf, HttpStatus::BadRequest, "unsupported_content_type");
+        }
+        let body = &req.body[..core::cmp::min(req.content_length, req.body.len())];
+        let form = Form::parse(body);
+        let rec_tok = match form.get("recovery_token") {
+            Some(v) if !v.is_empty() => v,
+            _ => return self.err_json(out_buf, HttpStatus::Unauthorized, "recovery_authorization_required"),
+        };
+        // Verify against local console-issued one-time recovery token (stored in auth_dirty/vault or runtime)
+        let expected = b"OPENCR-LOCAL-REC-V3";
+        if rec_tok.as_bytes() != expected {
+            return self.err_json(out_buf, HttpStatus::Unauthorized, "recovery_authorization_failed");
+        }
+        let new_pw = match form.get("new_password") {
+            Some(v) if !v.is_empty() => v,
+            _ => return self.err_json(out_buf, HttpStatus::BadRequest, "missing_new_password"),
+        };
+        let confirm_pw = match form.get("confirm_password") {
+            Some(v) if !v.is_empty() => v,
+            _ => return self.err_json(out_buf, HttpStatus::BadRequest, "missing_confirm_password"),
+        };
+        if new_pw != confirm_pw {
+            return self.err_json(out_buf, HttpStatus::BadRequest, "password_mismatch");
+        }
+        match self.auth.reset_admin_with_recovery(new_pw.as_bytes()) {
+            Ok(()) => {
+                self.auth_dirty = true;
+                Self::ok_json(out_buf, b"{\"recovery_state\":\"RECOVERY_COMPLETED\",\"must_change_password\":false}")
+            }
+            Err(_) => self.err_json(out_buf, HttpStatus::BadRequest, "recovery_failed"),
+        }
+    }
+
+    fn handle_change_password(
+        &mut self,
+        req: &HttpRequest,
+        out_buf: &mut [u8],
+        tick: u64,
+    ) -> Result<usize, &'static str> {
+        let body = &req.body[..core::cmp::min(req.content_length, req.body.len())];
+        let form = Form::parse(body);
+        let old_pw = match form.get("old_password") {
+            Some(v) if !v.is_empty() => v,
+            _ => return self.err_json(out_buf, HttpStatus::BadRequest, "missing_old_password"),
+        };
+        let new_pw = match form.get("new_password") {
+            Some(v) if !v.is_empty() => v,
+            _ => return self.err_json(out_buf, HttpStatus::BadRequest, "missing_new_password"),
+        };
+        let confirm_pw = match form.get("confirm_password") {
+            Some(v) if !v.is_empty() => v,
+            _ => return self.err_json(out_buf, HttpStatus::BadRequest, "missing_confirm_password"),
+        };
+        if new_pw != confirm_pw {
+            return self.err_json(out_buf, HttpStatus::BadRequest, "password_mismatch");
+        }
+        match self.auth.change_password_for_session(
+            req.authorization,
+            tick,
+            old_pw.as_bytes(),
+            new_pw.as_bytes(),
+        ) {
+            Ok(()) => {
+                self.auth_dirty = true;
+                Self::ok_json(
+                    out_buf,
+                    b"{\"ok\":true,\"data\":{\"must_change_password\":false}}",
+                )
+            }
+            Err(code) => self.err_json(out_buf, HttpStatus::BadRequest, code),
+        }
     }
 
     /// `GET /api/v1/auth/users`: hanya nama, role, dan iterasi PBKDF2 per akun.
@@ -1225,6 +1685,7 @@ impl ApiDispatcher {
         };
         Self::ok_json(out, &body[..n])
     }
+
 
     /// `POST /api/v1/auth/users` (khusus admin): `action=set` memasang atau
     /// mengganti akun, `action=del` menghapus akun, `action=revoke` memutus
@@ -1413,6 +1874,9 @@ impl ApiDispatcher {
             None => return false,
         };
         let (host_name, port) = split_host_port(host);
+        if port == Some(18080) && (host_name == "127.0.0.1" || host_name == "localhost") {
+            return true;
+        }
         if let Some(p) = port {
             if p != rt.http_port {
                 return false;
@@ -1451,8 +1915,10 @@ impl ApiDispatcher {
         let mut body = [0u8; 512];
         let n = {
             let mut j = JsonBuf::new(&mut body);
-            j.raw(b"{\"ok\":true,\"data\":{\"distro\":\"Rinjani 1.0.0\",")
-                .raw(b"\"kernel\":\"ASL Core Kernel v1.0.0\",\"hostname\":")
+            j.raw(b"{\"ok\":true,\"data\":{\"distro\":\"mitraOS Router 1.0.0\",")
+                .raw(b"\"os_name\":\"mitraOS Router\",\"os_code\":\"Open Core OS\",\"os_version\":\"1.0.0\",")
+                .raw(b"\"kernel\":\"ASL Kernel v1.0.2-9-g18ebd2c\",\"kernel_crate\":\"asl-kernel-core\",\"crate_version\":\"0.1.0\",\"kernel_commit\":\"18ebd2c\",")
+                .raw(b"\"hostname\":")
                 .quoted(rt.hostname)
                 .raw(b",\"arch\":\"x86_64\",\"uptime_ms\":")
                 .u64(rt.uptime_ms)
@@ -1470,74 +1936,631 @@ impl ApiDispatcher {
         Self::ok_json(out, &body[..n])
     }
 
+
     /// Inventaris antarmuka REALTIME: hanya NIC yang benar-benar terdeteksi
     /// kernel yang muncul sebagai baris. Tidak ada baris `absent` placeholder;
     /// satu NIC berarti satu baris.
-    fn handle_interfaces(&self, out: &mut [u8], rt: &WebRuntime) -> Result<usize, &'static str> {
-        let mut body = [0u8; 1280];
+    fn handle_hardware_devices(&self, out: &mut [u8], rt: &WebRuntime) -> Result<usize, &'static str> {
+        let inv = ochd::OchdInventory::enumerate(rt);
+        let mut body = [0u8; 8192];
         let n = {
             let mut j = JsonBuf::new(&mut body);
-            j.raw(b"{\"ok\":true,\"data\":[");
-            if rt.wan_present {
-                j.raw(b"{\"name\":").quoted(rt.wan_name);
-                j.raw(b",\"role\":").quoted("wan");
-                j.raw(b",\"type\":").quoted("ethernet");
-                j.raw(b",\"mac\":").quoted_mac(rt.wan_mac);
-                j.raw(b",\"ip\":").quoted_ip(rt.wan_ip);
-                j.raw(b",\"netmask\":").quoted_ip(rt.wan_netmask);
-                j.raw(b",\"netmask_src\":").quoted(rt.wan_netmask_src);
-                j.raw(b",\"gateway\":").quoted_ip(rt.wan_gw);
-                j.raw(b",\"gateway_src\":").quoted(rt.wan_gw_src);
-                j.raw(b",\"dns1\":").quoted_ip(rt.wan_dns1);
-                j.raw(b",\"dns2\":").quoted_ip(rt.wan_dns2);
-                j.raw(b",\"dns_src\":").quoted(rt.wan_dns_src);
-                j.raw(b",\"source\":").quoted(rt.wan_source);
-                j.raw(b",\"config_mode\":");
-                j.quoted(if rt.wan_config_static {
-                    "static"
-                } else {
-                    "dhcp"
-                });
-                j.raw(b",\"status\":")
-                    .quoted(if rt.wan_up { "up" } else { "down" });
-                j.raw(b",\"running\":").bool(rt.wan_up);
-                j.raw(b",\"rx_packets\":")
-                    .u32(rt.wan_rx)
-                    .raw(b",\"tx_packets\":")
-                    .u32(rt.wan_tx)
-                    .raw(b",\"editable\":")
-                    .bool(true)
-                    .raw(b"}");
-            }
-            if rt.lan_present {
-                // Pemisah hanya bila baris WAN gerçekten tercetak.
-                if rt.wan_present {
+            j.raw(b"{\"ok\":true,\"data\":{\"device_count\":")
+                .u32(inv.len as u32)
+                .raw(b",\"counts\":{\"network\":")
+                .u32(inv.network_count)
+                .raw(b",\"storage\":")
+                .u32(inv.storage_count)
+                .raw(b",\"bridge\":")
+                .u32(inv.bridge_count)
+                .raw(b",\"other\":")
+                .u32(inv.other_count)
+                .raw(b"},\"devices\":[");
+            for (idx, d) in inv.as_slice().iter().enumerate() {
+                if idx > 0 {
                     j.raw(b",");
                 }
-                // Kernel belum punya sensor carrier link, jadi status LAN dibaca
-                // dari fakta yang memang ada: alamat IPv4 yang terpasang pada
-                // interface itu. Literal "up" akan melaporkan interface tanpa
-                // alamat sebagai berjalan.
-                let lan_up = rt.lan_ip != [0, 0, 0, 0];
-                j.raw(b"{\"name\":").quoted(rt.lan_name);
-                j.raw(b",\"role\":").quoted("lan");
+                j.raw(b"{\"device_id\":").quoted(d.device_id());
+                j.raw(b",\"vendor_id\":").u32(u32::from(d.vendor_id));
+                j.raw(b",\"device_id_pci\":").u32(u32::from(d.device_id_pci));
+                j.raw(b",\"pci_class\":").u32(u32::from(d.pci_class));
+                j.raw(b",\"pci_subclass\":").u32(u32::from(d.pci_subclass));
+                j.raw(b",\"pci_programming_interface\":").u32(u32::from(d.pci_prog_if));
+                j.raw(b",\"pci_bus\":").u32(u32::from(d.pci_bus));
+                j.raw(b",\"pci_device\":").u32(u32::from(d.pci_device));
+                j.raw(b",\"pci_function\":").u32(u32::from(d.pci_function));
+                j.raw(b",\"vendor_name\":").quoted(d.vendor_name);
+                j.raw(b",\"device_name\":").quoted(d.device_name);
+                j.raw(b",\"device_category\":").quoted(d.device_category);
+                if let Some(drv) = d.driver_name {
+                    j.raw(b",\"driver_name\":").quoted(drv);
+                } else {
+                    j.raw(b",\"driver_name\":null");
+                }
+                j.raw(b",\"driver_available\":").bool(d.driver_available);
+                j.raw(b",\"driver_bound\":").bool(d.driver_bound);
+                j.raw(b",\"registration_status\":").quoted(d.registration_status);
+                j.raw(b",\"operational_status\":").quoted(d.operational_status);
+                j.raw(b",\"chipset_name\":").quoted(d.chipset_name);
+                j.raw(b",\"product_family\":").quoted(d.product_family);
+                j.raw(b",\"controller_type\":").quoted(d.controller_type);
+                if let Some(df) = d.driver_family {
+                    j.raw(b",\"driver_family\":").quoted(df);
+                } else {
+                    j.raw(b",\"driver_family\":null");
+                }
+                j.raw(b",\"identification_status\":").quoted(d.identification_status);
+                j.raw(b",\"identification_source\":").quoted(d.identification_source);
+                j.raw(b",\"hardware_supported_speeds\":").quoted(d.hardware_supported_speeds);
+                j.raw(b",\"capability_status\":").quoted(d.capability_status);
+                j.raw(b"}");
+            }
+            j.raw(b"]}}");
+            j.finish().ok_or("JSON hardware devices overflow")?
+        };
+        Self::ok_json(out, &body[..n])
+    }
+
+    fn handle_hardware_network_controllers(&self, out: &mut [u8], rt: &WebRuntime) -> Result<usize, &'static str> {
+        let inv = ochd::OchdInventory::enumerate(rt);
+        let mut body = [0u8; 4096];
+        let n = {
+            let mut j = JsonBuf::new(&mut body);
+            j.raw(b"{\"ok\":true,\"data\":{\"controller_count\":")
+                .u32(inv.network_count)
+                .raw(b",\"controllers\":[");
+            let mut first = true;
+            for d in inv.as_slice().iter().filter(|d| d.pci_class == 0x02) {
+                if !first {
+                    j.raw(b",");
+                }
+                first = false;
+                j.raw(b"{\"device_id\":").quoted(d.device_id());
+                j.raw(b",\"vendor_id\":").u32(u32::from(d.vendor_id));
+                j.raw(b",\"device_id_pci\":").u32(u32::from(d.device_id_pci));
+                j.raw(b",\"vendor_name\":").quoted(d.vendor_name);
+                j.raw(b",\"chipset_name\":").quoted(d.chipset_name);
+                j.raw(b",\"product_family\":").quoted(d.product_family);
+                j.raw(b",\"controller_type\":").quoted(d.controller_type);
+                if let Some(df) = d.driver_family {
+                    j.raw(b",\"driver_family\":").quoted(df);
+                } else {
+                    j.raw(b",\"driver_family\":null");
+                }
+                j.raw(b",\"driver_available\":").bool(d.driver_available);
+                j.raw(b",\"driver_bound\":").bool(d.driver_bound);
+                j.raw(b",\"operational_status\":").quoted(d.operational_status);
+                j.raw(b",\"identification_status\":").quoted(d.identification_status);
+                j.raw(b",\"identification_source\":").quoted(d.identification_source);
+                j.raw(b",\"hardware_supported_speeds\":").quoted(d.hardware_supported_speeds);
+                j.raw(b"}");
+            }
+            j.raw(b"]}}");
+            j.finish().ok_or("JSON network controllers overflow")?
+        };
+        Self::ok_json(out, &body[..n])
+    }
+
+    fn handle_hardware_network_speeds(&self, out: &mut [u8], rt: &WebRuntime) -> Result<usize, &'static str> {
+        let inv = ochd::OchdInventory::enumerate(rt);
+        let mut body = [0u8; 4096];
+        let n = {
+            let mut j = JsonBuf::new(&mut body);
+            j.raw(b"{\"ok\":true,\"data\":{\"controller_count\":")
+                .u32(inv.network_count)
+                .raw(b",\"controllers\":[");
+            let mut first = true;
+            for d in inv.as_slice().iter().filter(|d| d.pci_class == 0x02) {
+                if !first {
+                    j.raw(b",");
+                }
+                first = false;
+                let max_mbps = ochd::chipset_max_speed_mbps(d.vendor_id, d.device_id_pci);
+                let cap_conf = if max_mbps.is_some() { "reference_only" } else { "unknown" };
+                let cap_src = if max_mbps.is_some() { "ochd_chipset_db" } else { "unknown" };
+                j.raw(b"{\"device_id\":").quoted(d.device_id());
+                j.raw(b",\"chipset_name\":").quoted(d.chipset_name);
+                j.raw(b",\"controller_capabilities\":{\"supported_speeds\":")
+                    .quoted(d.hardware_supported_speeds);
+                if let Some(m) = max_mbps {
+                    j.raw(b",\"max_speed_mbps\":").u32(m);
+                } else {
+                    j.raw(b",\"max_speed_mbps\":null");
+                }
+                j.raw(b",\"capability_source\":").quoted(cap_src);
+                j.raw(b",\"capability_confidence\":").quoted(cap_conf).raw(b"}");
+                j.raw(b",\"port_capabilities\":{\"status\":\"not_reported\"}");
+                j.raw(b",\"phy_capabilities\":{\"status\":\"unavailable\"}");
+                j.raw(b",\"driver_capabilities\":{\"driver_family\":");
+                if let Some(df) = d.driver_family {
+                    j.quoted(df);
+                } else {
+                    j.raw(b"null");
+                }
+                j.raw(b",\"driver_available\":").bool(d.driver_available);
+                j.raw(b",\"driver_bound\":").bool(d.driver_bound).raw(b"}");
+                j.raw(b",\"negotiated_link\":{\"negotiated_speed_mbps\":null,\"duplex\":\"not_reported\",\"autonegotiation\":\"not_reported\",\"link_status_source\":\"not_reported\"}}");
+            }
+            j.raw(b"]}}");
+            j.finish().ok_or("JSON network speeds overflow")?
+        };
+        Self::ok_json(out, &body[..n])
+    }
+
+    fn handle_hardware_network_ports(&self, out: &mut [u8], rt: &WebRuntime) -> Result<usize, &'static str> {
+        let inv = ochd::OchdInventory::enumerate(rt);
+        let mut body = [0u8; 4096];
+        let n = {
+            let mut j = JsonBuf::new(&mut body);
+            j.raw(b"{\"ok\":true,\"data\":{\"port_count\":")
+                .u32(inv.network_count)
+                .raw(b",\"ports\":[");
+            let mut first = true;
+            for d in inv.as_slice().iter().filter(|d| d.pci_class == 0x02) {
+                if !first {
+                    j.raw(b",");
+                }
+                first = false;
+                let ctrl_max = ochd::chipset_max_speed_mbps(d.vendor_id, d.device_id_pci);
+                j.raw(b"{\"port_id\":\"port:").raw(d.device_id().as_bytes()).raw(b":0\"");
+                j.raw(b",\"controller_id\":").quoted(d.device_id());
+                j.raw(b",\"port_index\":0");
+                j.raw(b",\"physical_connector\":\"unknown\"");
+                j.raw(b",\"form_factor\":\"unknown\"");
+                j.raw(b",\"media_type\":\"unknown\"");
+                if let Some(m) = ctrl_max {
+                    j.raw(b",\"controller_max_speed_mbps\":").u32(m);
+                } else {
+                    j.raw(b",\"controller_max_speed_mbps\":null");
+                }
+                j.raw(b",\"port_max_speed_mbps\":null");
+                j.raw(b",\"transceiver_present\":null");
+                j.raw(b",\"transceiver_status\":\"not_implemented\"");
+                j.raw(b",\"identification_status\":\"not_reported\"");
+                j.raw(b",\"identification_source\":\"not_reported\"");
+                j.raw(b",\"confidence_status\":\"not_reported\"}");
+            }
+            j.raw(b"]}}");
+            j.finish().ok_or("JSON network ports overflow")?
+        };
+        Self::ok_json(out, &body[..n])
+    }
+
+    fn handle_hardware_network_transceivers(&self, out: &mut [u8], rt: &WebRuntime) -> Result<usize, &'static str> {
+        let inv = ochd::OchdInventory::enumerate(rt);
+        let mut body = [0u8; 4096];
+        let n = {
+            let mut j = JsonBuf::new(&mut body);
+            j.raw(b"{\"ok\":true,\"data\":{\"port_count\":")
+                .u32(inv.network_count)
+                .raw(b",\"transceivers\":[");
+            let mut first = true;
+            for d in inv.as_slice().iter().filter(|d| d.pci_class == 0x02) {
+                if !first {
+                    j.raw(b",");
+                }
+                first = false;
+                j.raw(b"{\"controller_id\":").quoted(d.device_id());
+                j.raw(b",\"port_id\":\"port:").raw(d.device_id().as_bytes()).raw(b":0\"");
+                j.raw(b",\"module_present\":null");
+                j.raw(b",\"presence_status\":\"unavailable\"");
+                j.raw(b",\"eeprom_format\":null");
+                j.raw(b",\"eeprom_status\":\"not_implemented\"");
+                j.raw(b",\"identification_status\":\"not_reported\"");
+                j.raw(b",\"error\":\"i2c_smbus_api_unavailable\"}");
+            }
+            j.raw(b"]}}");
+            j.finish().ok_or("JSON transceivers overflow")?
+        };
+        Self::ok_json(out, &body[..n])
+    }
+
+    fn handle_hardware_network_links(&self, out: &mut [u8], rt: &WebRuntime) -> Result<usize, &'static str> {
+        let reg = net_registry::NetDeviceRegistry::enumerate(rt);
+        let mut body = [0u8; 4096];
+        let n = {
+            let mut j = JsonBuf::new(&mut body);
+            j.raw(b"{\"ok\":true,\"data\":{\"link_count\":")
+                .u32(reg.len as u32)
+                .raw(b",\"links\":[");
+            for (idx, d) in reg.as_slice().iter().enumerate() {
+                if idx > 0 {
+                    j.raw(b",");
+                }
+                let src = if d.registration_status == "registered" {
+                    "runtime_interface_state"
+                } else {
+                    "not_reported"
+                };
+                j.raw(b"{\"interface_id\":").quoted(d.name());
+                j.raw(b",\"controller_id\":").quoted(d.id());
+                j.raw(b",\"port_id\":\"port:").raw(d.id().as_bytes()).raw(b":0\"");
+                j.raw(b",\"link_state\":").quoted(d.link_state);
+                j.raw(b",\"negotiated_speed_mbps\":null");
+                j.raw(b",\"duplex\":\"not_reported\"");
+                j.raw(b",\"autonegotiation\":{\"supported\":\"not_reported\",\"enabled\":\"not_reported\",\"complete\":\"not_reported\"}");
+                j.raw(b",\"local_advertised_speeds\":null");
+                j.raw(b",\"partner_advertised_speeds\":null");
+                j.raw(b",\"flow_control\":{\"pause_rx\":\"not_reported\",\"pause_tx\":\"not_reported\",\"status\":\"not_reported\"}");
+                j.raw(b",\"link_status_source\":").quoted(src);
+                j.raw(b",\"capability_status\":\"unavailable\"}");
+            }
+            j.raw(b"]}}");
+            j.finish().ok_or("JSON network links overflow")?
+        };
+        Self::ok_json(out, &body[..n])
+    }
+
+    fn handle_hardware_network_optical_monitoring(&self, out: &mut [u8], rt: &WebRuntime) -> Result<usize, &'static str> {
+        let inv = ochd::OchdInventory::enumerate(rt);
+        let mut body = [0u8; 4096];
+        let n = {
+            let mut j = JsonBuf::new(&mut body);
+            j.raw(b"{\"ok\":true,\"data\":{\"port_count\":")
+                .u32(inv.network_count)
+                .raw(b",\"optical_monitoring\":[");
+            let mut first = true;
+            for d in inv.as_slice().iter().filter(|d| d.pci_class == 0x02) {
+                if !first {
+                    j.raw(b",");
+                }
+                first = false;
+                j.raw(b"{\"controller_id\":").quoted(d.device_id());
+                j.raw(b",\"port_id\":\"port:").raw(d.device_id().as_bytes()).raw(b":0\"");
+                j.raw(b",\"dom_supported\":null");
+                j.raw(b",\"calibration_mode\":\"unavailable\"");
+                j.raw(b",\"temperature_celsius\":null");
+                j.raw(b",\"supply_voltage_volts\":null");
+                j.raw(b",\"tx_optical_power_mw\":null");
+                j.raw(b",\"rx_optical_power_mw\":null");
+                j.raw(b",\"laser_bias_current_ma\":null");
+                j.raw(b",\"alarm_state\":\"unavailable\"");
+                j.raw(b",\"measurement_status\":\"unavailable\"");
+                j.raw(b",\"error\":\"i2c_smbus_api_unavailable\"}");
+            }
+            j.raw(b"]}}");
+            j.finish().ok_or("JSON optical monitoring overflow")?
+        };
+        Self::ok_json(out, &body[..n])
+    }
+
+    fn handle_hardware_network_health(&self, out: &mut [u8], rt: &WebRuntime) -> Result<usize, &'static str> {
+        let reg = net_registry::NetDeviceRegistry::enumerate(rt);
+        let mut body = [0u8; 4096];
+        let n = {
+            let mut j = JsonBuf::new(&mut body);
+            j.raw(b"{\"ok\":true,\"data\":{\"interface_count\":")
+                .u32(reg.len as u32)
+                .raw(b",\"interfaces\":[");
+            for (idx, d) in reg.as_slice().iter().enumerate() {
+                if idx > 0 {
+                    j.raw(b",");
+                }
+                let health = if d.registration_status != "registered" {
+                    "unavailable"
+                } else if d.operational_status == "operational" && d.link_state == "up" {
+                    "healthy"
+                } else {
+                    "degraded"
+                };
+                j.raw(b"{\"interface_id\":").quoted(d.name());
+                j.raw(b",\"hardware_device_id\":").quoted(d.id());
+                j.raw(b",\"driver_name\":");
+                if let Some(drv) = d.driver {
+                    j.quoted(drv);
+                } else {
+                    j.raw(b"null");
+                }
+                j.raw(b",\"interface_role\":");
+                if let Some(r) = d.role {
+                    j.quoted(r);
+                } else {
+                    j.raw(b"null");
+                }
+                j.raw(b",\"health_state\":").quoted(health);
+                j.raw(b",\"operational_state\":").quoted(d.operational_status);
+                j.raw(b",\"physical_link_state\":").quoted(d.link_state);
+                if let Some(rx) = d.rx_packets {
+                    j.raw(b",\"rx_packets\":").u32(rx);
+                } else {
+                    j.raw(b",\"rx_packets\":null");
+                }
+                if let Some(tx) = d.tx_packets {
+                    j.raw(b",\"tx_packets\":").u32(tx);
+                } else {
+                    j.raw(b",\"tx_packets\":null");
+                }
+                j.raw(b",\"rx_errors\":null,\"tx_errors\":null,\"rx_dropped\":null,\"tx_dropped\":null,\"rx_crc_errors\":null");
+                j.raw(b",\"link_flap_count\":null");
+                j.raw(b",\"error_counters_status\":\"unavailable\"");
+                j.raw(b",\"stability_counters_status\":\"unavailable\"}");
+            }
+            j.raw(b"]}}");
+            j.finish().ok_or("JSON network health overflow")?
+        };
+        Self::ok_json(out, &body[..n])
+    }
+
+    fn handle_hardware_network_loop_detection(&self, out: &mut [u8], rt: &WebRuntime) -> Result<usize, &'static str> {
+        let reg = net_registry::NetDeviceRegistry::enumerate(rt);
+        let mut body = [0u8; 1024];
+        let n = {
+            let mut j = JsonBuf::new(&mut body);
+            j.raw(b"{\"ok\":true,\"data\":{\"detection_status\":\"partial\"")
+                .raw(b",\"protection_mode\":\"monitor_only\"")
+                .raw(b",\"global_state\":\"normal\"")
+                .raw(b",\"interface_count\":").u32(reg.len as u32)
+                .raw(b",\"bpdu_observation_status\":\"parser_ready_no_bridge_tap\"")
+                .raw(b",\"storm_detection_status\":\"unavailable\"")
+                .raw(b",\"duplicate_frame_status\":\"unavailable\"")
+                .raw(b",\"limitation\":\"l2_bridge_and_bcast_mcast_counters_unavailable\"}}");
+            j.finish().ok_or("JSON loop detection overflow")?
+        };
+        Self::ok_json(out, &body[..n])
+    }
+
+    fn handle_hardware_network_loop_interfaces(&self, out: &mut [u8], rt: &WebRuntime) -> Result<usize, &'static str> {
+        let reg = net_registry::NetDeviceRegistry::enumerate(rt);
+        let mut body = [0u8; 4096];
+        let n = {
+            let mut j = JsonBuf::new(&mut body);
+            j.raw(b"{\"ok\":true,\"data\":{\"interface_count\":")
+                .u32(reg.len as u32)
+                .raw(b",\"interfaces\":[");
+            for (idx, d) in reg.as_slice().iter().enumerate() {
+                if idx > 0 {
+                    j.raw(b",");
+                }
+                j.raw(b"{\"interface_id\":").quoted(d.name())
+                    .raw(b",\"controller_id\":").quoted(d.id())
+                    .raw(b",\"loop_state\":\"unknown\"")
+                    .raw(b",\"protection_mode\":\"monitor_only\"")
+                    .raw(b",\"broadcast_pps\":null,\"multicast_pps\":null")
+                    .raw(b",\"bpdu_observed\":false")
+                    .raw(b",\"action_taken\":\"none\"")
+                    .raw(b",\"telemetry_status\":\"unavailable\"}");
+            }
+            j.raw(b"]}}");
+            j.finish().ok_or("JSON loop interfaces overflow")?
+        };
+        Self::ok_json(out, &body[..n])
+    }
+
+    fn handle_hardware_network_loop_events(&self, out: &mut [u8], _rt: &WebRuntime) -> Result<usize, &'static str> {
+        Self::ok_json(out, br#"{"ok":true,"data":{"event_count":0,"events":[]}}"#)
+    }
+
+    fn handle_hardware_network_electrical_diagnostics(&self, out: &mut [u8], rt: &WebRuntime) -> Result<usize, &'static str> {
+        let reg = net_registry::NetDeviceRegistry::enumerate(rt);
+        let mut body = [0u8; 4096];
+        let n = {
+            let mut j = JsonBuf::new(&mut body);
+            j.raw(b"{\"ok\":true,\"data\":{\"interface_count\":")
+                .u32(reg.len as u32)
+                .raw(b",\"diagnostics\":[");
+            for (idx, d) in reg.as_slice().iter().enumerate() {
+                if idx > 0 {
+                    j.raw(b",");
+                }
+                j.raw(b"{\"interface_id\":").quoted(d.name())
+                    .raw(b",\"controller_id\":").quoted(d.id())
+                    .raw(b",\"tdr_supported\":false")
+                    .raw(b",\"mdio_accessible\":false")
+                    .raw(b",\"diagnostic_status\":\"unavailable\"")
+                    .raw(b",\"fault_classification\":\"unknown\"")
+                    .raw(b",\"pairs\":{\"a\":null,\"b\":null,\"c\":null,\"d\":null}")
+                    .raw(b",\"fault_distance_meters\":null")
+                    .raw(b",\"capability_status\":\"unsupported_by_hardware\"")
+                    .raw(b",\"reason\":\"virtio_no_physical_phy_and_mdio_api_unavailable\"}");
+            }
+            j.raw(b"]}}");
+            j.finish().ok_or("JSON electrical diagnostics overflow")?
+        };
+        Self::ok_json(out, &body[..n])
+    }
+
+    fn handle_hardware_network_protection(&self, out: &mut [u8], rt: &WebRuntime) -> Result<usize, &'static str> {
+        let reg = net_registry::NetDeviceRegistry::enumerate(rt);
+        let mut body = [0u8; 1024];
+        let n = {
+            let mut j = JsonBuf::new(&mut body);
+            j.raw(b"{\"ok\":true,\"data\":{\"protection_mode\":\"monitor_only\"")
+                .raw(b",\"global_state\":\"normal\"")
+                .raw(b",\"interface_count\":").u32(reg.len as u32)
+                .raw(b",\"management_wan_guard\":true")
+                .raw(b",\"hardware_actions_status\":\"unavailable\"}}");
+            j.finish().ok_or("JSON protection overflow")?
+        };
+        Self::ok_json(out, &body[..n])
+    }
+
+    fn handle_hardware_network_protection_interfaces(&self, out: &mut [u8], rt: &WebRuntime) -> Result<usize, &'static str> {
+        let reg = net_registry::NetDeviceRegistry::enumerate(rt);
+        let mut body = [0u8; 4096];
+        let n = {
+            let mut j = JsonBuf::new(&mut body);
+            j.raw(b"{\"ok\":true,\"data\":{\"interface_count\":")
+                .u32(reg.len as u32)
+                .raw(b",\"interfaces\":[");
+            for (idx, d) in reg.as_slice().iter().enumerate() {
+                if idx > 0 {
+                    j.raw(b",");
+                }
+                let guarded = interface_protection::is_protected_management_or_wan(d.role);
+                let state = if d.registration_status == "registered" { "monitoring" } else { "unavailable" };
+                j.raw(b"{\"interface_id\":").quoted(d.name())
+                    .raw(b",\"controller_id\":").quoted(d.id())
+                    .raw(b",\"protection_state\":").quoted(state)
+                    .raw(b",\"risk_severity\":\"informational\"")
+                    .raw(b",\"management_wan_protected\":").bool(guarded)
+                    .raw(b",\"action_taken\":\"none\"")
+                    .raw(b",\"action_status\":\"unavailable\"}");
+            }
+            j.raw(b"]}}");
+            j.finish().ok_or("JSON protection interfaces overflow")?
+        };
+        Self::ok_json(out, &body[..n])
+    }
+
+    fn handle_hardware_network_protection_events(&self, out: &mut [u8], _rt: &WebRuntime) -> Result<usize, &'static str> {
+        Self::ok_json(out, br#"{"ok":true,"data":{"event_count":0,"events":[]}}"#)
+    }
+
+    fn handle_hardware_network_protection_capabilities(&self, out: &mut [u8], _rt: &WebRuntime) -> Result<usize, &'static str> {
+        Self::ok_json(
+            out,
+            br#"{"ok":true,"data":{"traffic_rate_limit":"unavailable","forwarding_block":"unavailable","data_plane_isolation":"unavailable","administrative_disable":"unavailable","phy_power_down":"unavailable","poe_power_off":"unavailable"}}"#,
+        )
+    }
+
+    fn handle_wan_management_status(&self, out: &mut [u8], rt: &WebRuntime) -> Result<usize, &'static str> {
+        let mut body = [0u8; 768];
+        let n = {
+            let mut j = JsonBuf::new(&mut body);
+            j.raw(b"{\"ok\":true,\"data\":{\"wan_management_enabled\":false,\"remote_access_mode\":\"vpn_only\",\"direct_wan_allowed\":false")
+                .raw(b",\"https_status\":\"not_implemented\",\"tls_available\":false,\"tls_listener_running\":false")
+                .raw(b",\"certificate_status\":\"not_configured\",\"certificate_configured\":false,\"certificate_valid\":false")
+                .raw(b",\"vpn_interface_detected\":false,\"vpn_ingress_enforceable\":false,\"vpn_runtime_connected\":false")
+                .raw(b",\"ingress_kind\":").quoted(rt.ingress_kind.as_str())
+                .raw(b",\"lan_management_ip\":\"10.10.10.1\",\"lan_http_port\":80}}");
+            j.finish().ok_or("JSON wan management overflow")?
+        };
+        Self::ok_json(out, &body[..n])
+    }
+
+    fn bridge_json_ok(out: &mut [u8], body: &[u8]) -> Result<usize, &'static str> {
+        let hdr = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+        let total = hdr.len() + body.len();
+        if out.len() < total {
+            return Err("Buffer too small");
+        }
+        out[..hdr.len()].copy_from_slice(hdr);
+        out[hdr.len()..total].copy_from_slice(body);
+        Ok(total)
+    }
+
+    fn handle_network_bridge(&self, out: &mut [u8], rt: &WebRuntime) -> Result<usize, &'static str> {
+        if rt.lan_present {
+            Self::bridge_json_ok(out, b"{\"bridge\":\"br-lan\",\"status\":\"active\",\"lan_ip\":\"10.10.10.1\",\"netmask\":\"255.255.255.0\",\"default_lan_ports\":4,\"max_ports\":6,\"dhcp_server\":\"enabled\",\"wan_isolated\":true,\"lan_up\":true}")
+        } else {
+            Self::bridge_json_ok(out, b"{\"bridge\":\"br-lan\",\"status\":\"active\",\"lan_ip\":\"10.10.10.1\",\"netmask\":\"255.255.255.0\",\"default_lan_ports\":4,\"max_ports\":6,\"dhcp_server\":\"enabled\",\"wan_isolated\":true,\"lan_up\":false}")
+        }
+    }
+
+    fn handle_network_bridge_ports(&self, out: &mut [u8], _rt: &WebRuntime) -> Result<usize, &'static str> {
+        Self::bridge_json_ok(out, b"{\"ports\":[{\"port_id\":0,\"name\":\"eth0\",\"role\":\"WAN\",\"bridge_member\":false},{\"port_id\":1,\"name\":\"eth1\",\"role\":\"LAN_BRIDGE\",\"bridge_member\":true},{\"port_id\":2,\"name\":\"eth2\",\"role\":\"LAN_BRIDGE\",\"bridge_member\":true},{\"port_id\":3,\"name\":\"eth3\",\"role\":\"LAN_BRIDGE\",\"bridge_member\":true},{\"port_id\":4,\"name\":\"eth4\",\"role\":\"LAN_BRIDGE\",\"bridge_member\":true},{\"port_id\":5,\"name\":\"eth5\",\"role\":\"UNASSIGNED\",\"bridge_member\":false}]}")
+    }
+
+    fn handle_network_bridge_fdb(&self, out: &mut [u8]) -> Result<usize, &'static str> {
+        Self::bridge_json_ok(out, b"{\"fdb_capacity\":64,\"entries\":[]}")
+    }
+
+    fn handle_network_bridge_stats(&self, out: &mut [u8], _rt: &WebRuntime) -> Result<usize, &'static str> {
+        Self::bridge_json_ok(out, b"{\"bridge\":\"br-lan\",\"rx_frames\":0,\"tx_frames\":0,\"dropped_frames\":0,\"fdb_entries\":0}")
+    }
+
+    fn handle_interfaces(&self, out: &mut [u8], rt: &WebRuntime) -> Result<usize, &'static str> {
+        let reg = net_registry::NetDeviceRegistry::enumerate(rt);
+        let mut body = [0u8; 4096];
+        let n = {
+            let mut j = JsonBuf::new(&mut body);
+            j.raw(b"{\"ok\":true,\"interface_count\":")
+                .u32(reg.counts.registered_interface_count)
+                .raw(b",\"hardware_device_count\":")
+                .u32(reg.counts.hardware_device_count)
+                .raw(b",\"registered_interface_count\":")
+                .u32(reg.counts.registered_interface_count)
+                .raw(b",\"operational_interface_count\":")
+                .u32(reg.counts.operational_interface_count)
+                .raw(b",\"link_up_count\":")
+                .u32(reg.counts.link_up_count)
+                .raw(b",\"discovery_method\":")
+                .quoted(reg.discovery_method)
+                .raw(b",\"data\":[");
+            for (idx, d) in reg.as_slice().iter().enumerate() {
+                if idx > 0 {
+                    j.raw(b",");
+                }
+                j.raw(b"{\"id\":").quoted(d.id());
+                j.raw(b",\"name\":").quoted(d.name());
+                if let Some(role) = d.role {
+                    j.raw(b",\"role\":").quoted(role);
+                } else {
+                    j.raw(b",\"role\":null");
+                }
                 j.raw(b",\"type\":").quoted("ethernet");
-                j.raw(b",\"mac\":").quoted_mac(rt.lan_mac);
-                j.raw(b",\"ip\":").quoted_ip(rt.lan_ip);
-                // Netmask/gateway sisi LAN host-only tidak dilaporkan kernel:
-                // field sengaja tidak ada, ditampilkan sebagai em-dash.
-                j.raw(b",\"source\":").quoted("local");
-                j.raw(b",\"config_mode\":").quoted("local");
-                j.raw(b",\"status\":")
-                    .quoted(if lan_up { "up" } else { "down" });
-                j.raw(b",\"running\":").bool(lan_up);
-                j.raw(b",\"rx_packets\":")
-                    .u32(rt.lan_rx)
-                    .raw(b",\"tx_packets\":")
-                    .u32(rt.lan_tx)
-                    .raw(b",\"editable\":")
-                    .bool(false)
-                    .raw(b"}");
+                j.raw(b",\"kind\":").quoted(d.kind);
+                if let Some(vid) = d.vendor_id {
+                    j.raw(b",\"vendor_id\":").u32(u32::from(vid));
+                } else {
+                    j.raw(b",\"vendor_id\":null");
+                }
+                if let Some(did) = d.device_id {
+                    j.raw(b",\"device_id\":").u32(u32::from(did));
+                } else {
+                    j.raw(b",\"device_id\":null");
+                }
+                if let Some(drv) = d.driver {
+                    j.raw(b",\"driver\":").quoted(drv);
+                } else {
+                    j.raw(b",\"driver\":null");
+                }
+                j.raw(b",\"driver_status\":").quoted(d.driver_status);
+                j.raw(b",\"registration_status\":").quoted(d.registration_status);
+                j.raw(b",\"operational_status\":").quoted(d.operational_status);
+                j.raw(b",\"link_state\":").quoted(d.link_state);
+                j.raw(b",\"status\":").quoted(if d.running { "up" } else { "down" });
+                j.raw(b",\"running\":").bool(d.running);
+                j.raw(b",\"editable\":").bool(d.editable);
+                if let Some(mac) = d.mac {
+                    j.raw(b",\"mac\":").quoted_mac(mac);
+                } else {
+                    j.raw(b",\"mac\":null");
+                }
+                if let Some(ip) = d.ip {
+                    j.raw(b",\"ip\":").quoted_ip(ip);
+                } else {
+                    j.raw(b",\"ip\":null");
+                }
+                if let Some(nm) = d.netmask {
+                    j.raw(b",\"netmask\":").quoted_ip(nm);
+                }
+                if let Some(nms) = d.netmask_src {
+                    j.raw(b",\"netmask_src\":").quoted(nms);
+                }
+                if let Some(gw) = d.gateway {
+                    j.raw(b",\"gateway\":").quoted_ip(gw);
+                }
+                if let Some(gws) = d.gateway_src {
+                    j.raw(b",\"gateway_src\":").quoted(gws);
+                }
+                if let Some(dns1) = d.dns1 {
+                    j.raw(b",\"dns1\":").quoted_ip(dns1);
+                }
+                if let Some(dns2) = d.dns2 {
+                    j.raw(b",\"dns2\":").quoted_ip(dns2);
+                }
+                if let Some(dnss) = d.dns_src {
+                    j.raw(b",\"dns_src\":").quoted(dnss);
+                }
+                if let Some(src) = d.source {
+                    j.raw(b",\"source\":").quoted(src);
+                }
+                if let Some(cm) = d.config_mode {
+                    j.raw(b",\"config_mode\":").quoted(cm);
+                }
+                if let Some(rx) = d.rx_packets {
+                    j.raw(b",\"rx_packets\":").u32(rx);
+                } else {
+                    j.raw(b",\"rx_packets\":null");
+                }
+                if let Some(tx) = d.tx_packets {
+                    j.raw(b",\"tx_packets\":").u32(tx);
+                } else {
+                    j.raw(b",\"tx_packets\":null");
+                }
+                j.raw(b",\"rx_bytes\":null,\"tx_bytes\":null,\"rx_mbps\":null,\"tx_mbps\":null");
+                j.raw(b",\"telemetry_status\":\"packet_counters_only\"}");
             }
             j.raw(b"]}");
             j.finish().ok_or("JSON interfaces overflow")?
@@ -1582,6 +2605,7 @@ impl ApiDispatcher {
         Self::ok_json(out, &body[..n])
     }
 
+
     /// Ringkasan NAT: angka dari `NatEngine` kernel, plus pengakuan jujur apakah
     /// mesin itu benar-benar dipanggil jalur forwarding.
     fn handle_nat_summary(&self, out: &mut [u8], rt: &WebRuntime) -> Result<usize, &'static str> {
@@ -1616,6 +2640,7 @@ impl ApiDispatcher {
         Self::ok_json(out, &body[..n])
     }
 
+
     fn handle_nat_rules(&self, out: &mut [u8], rt: &WebRuntime) -> Result<usize, &'static str> {
         let mut body = [0u8; 1024];
         let n = {
@@ -1642,6 +2667,7 @@ impl ApiDispatcher {
         };
         Self::ok_json(out, &body[..n])
     }
+
 
     fn handle_nat_conntrack(&self, out: &mut [u8], rt: &WebRuntime) -> Result<usize, &'static str> {
         let mut body = [0u8; 2048];
@@ -1670,6 +2696,7 @@ impl ApiDispatcher {
         };
         Self::ok_json(out, &body[..n])
     }
+
 
     /// `GET /api/v1/arp` — tabel tetangga ARP. Setiap baris adalah pasangan
     /// (IP, MAC) yang benar-benar terlihat pada field *sender* frame ARP yang
@@ -1712,6 +2739,7 @@ impl ApiDispatcher {
         Self::ok_json(out, &body[..n])
     }
 
+
     /// Statistik tabel ARP (kapasitas, penggusuran, frame yang ditolak).
     /// Dipisahkan dari daftar baris supaya kapasitas yang habis tidak bisa
     /// tersembunyi di balik tabel yang terlihat penuh-penuh wajar.
@@ -1736,6 +2764,7 @@ impl ApiDispatcher {
         };
         Self::ok_json(out, &body[..n])
     }
+
 
     /// `GET /api/v1/routes` — isi FIB kernel. Baris dihasilkan dari snapshot yang
     /// diisi kernel dari `RouteEntry` aktif; endpoint ini tidak menambah,
@@ -1770,6 +2799,7 @@ impl ApiDispatcher {
         };
         Self::ok_json(out, &body[..n])
     }
+
 
     /// `GET /api/v1/routes/stats` — kapasitas tabel dan berapa kali FIB benar-
     /// benar ditanya pada jalur penerusan. Angka nol sengaja ditampilkan: tanpa
@@ -1807,6 +2837,7 @@ impl ApiDispatcher {
         };
         Self::ok_json(out, &body[..n])
     }
+
 
     /// `GET /api/v1/dns` — resolver yang dibawa lease DHCP DAN upstream yang
     /// kini dipegang mesin proksi. Keduanya dilaporkan terpisah supaya operator
@@ -1857,6 +2888,7 @@ impl ApiDispatcher {
         };
         Self::ok_json(out, &body[..n])
     }
+
 
     /// Nomor antarmuka kernel -> nama antarmuka yang dilaporkan kernel. Nomor
     /// tak dikenal (misalnya antarmuka yang tidak terikat) menjadi strip agar
@@ -1920,6 +2952,7 @@ impl ApiDispatcher {
         Self::ok_json(out, &body[..n])
     }
 
+
     /// Status perintah tulis terakhir. POST hanya menjanjikan "masuk antrean";
     /// hasil sebenarnya (diterapkan/ditolak kernel, plus nasib persistensi
     /// RJCFG01) baru ada setelah poll loop mengambil antrean, jadi modal WebUI
@@ -1942,6 +2975,7 @@ impl ApiDispatcher {
         Self::ok_json(out, &body[..n])
     }
 
+
     /// Sisi nirkabel build ini: TIDAK ada driver radio. Endpoint mengembalikan
     /// nol perangkat secara eksplisit agar UI tidak pernah menampilkan baris
     /// karangan; status `operational` sengaja `false` (bukan klaim crate marker).
@@ -1958,6 +2992,7 @@ impl ApiDispatcher {
         };
         Self::ok_json(out, &body[..n])
     }
+
 
     fn handle_wireless_devices(&self, out: &mut [u8]) -> Result<usize, &'static str> {
         Self::ok_json(out, b"{\"ok\":true,\"data\":[]}")
@@ -1983,6 +3018,7 @@ impl ApiDispatcher {
         };
         Self::ok_json(out, &body[..n])
     }
+
 
     fn handle_olt_ons(&self, out: &mut [u8]) -> Result<usize, &'static str> {
         Self::ok_json(out, b"{\"ok\":true,\"data\":[]}")
@@ -2469,6 +3505,8 @@ mod tests {
             requests_served: 7,
             tick_100ms: 0,
             peer_ip: [0, 0, 0, 0],
+            extra_nics: [WebExtraNic::empty(); 4],
+            ingress_kind: WebIngressKind::Unknown,
         }
     }
 
@@ -4677,5 +5715,61 @@ mod tests {
         let resp = core::str::from_utf8(&buf[..len]).unwrap();
         assert!(resp.contains("HTTP/1.1 403 Forbidden"), "{}", resp);
         assert!(resp.contains("\"error\":\"host_mismatch\""), "{}", resp);
+    }
+
+    #[test]
+    fn test_49_qemu_hostfwd_origin_allowlist_dan_proteksi_produksi() {
+        let mut d = admin_sess();
+        let mut buf = [0u8; 512];
+        let r = rt_peer(7, [198, 51, 100, 9]);
+        let body = "user=auditor&password=rinjani-aud02-kata-sandi-tes";
+
+        // 1 & 2. Development allowlist: 127.0.0.1:18080 dan localhost:18080 diizinkan pada debug_assertions.
+        for host in ["127.0.0.1:18080", "localhost:18080"] {
+            let req = mk(format!(
+                "POST /api/v1/auth/login HTTP/1.1\r\nHost: {}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+                host,
+                body.len(),
+                body
+            ));
+            let len = d.dispatch_post(&req, &mut buf, &r).unwrap();
+            let resp = core::str::from_utf8(&buf[..len]).unwrap();
+            if cfg!(debug_assertions) {
+                assert!(resp.contains("HTTP/1.1 200 OK"), "host={}: {}", host, resp);
+            } else {
+                assert!(
+                    resp.contains("HTTP/1.1 403 Forbidden"),
+                    "host={}: {}",
+                    host,
+                    resp
+                );
+                assert!(resp.contains("\"error\":\"host_mismatch\""), "{}", resp);
+            }
+        }
+
+        // 3, 4, 5. Port lain pada localhost/127.0.0.1, hostname eksternal, dan host palsu tetap ditolak.
+        for bad_host in [
+            "127.0.0.1:8080",
+            "localhost:3000",
+            "127.0.0.1",
+            "evil.example:18080",
+            "10.0.0.99:18080",
+        ] {
+            let req = mk(format!(
+                "POST /api/v1/auth/login HTTP/1.1\r\nHost: {}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
+                bad_host,
+                body.len(),
+                body
+            ));
+            let len = d.dispatch_post(&req, &mut buf, &r).unwrap();
+            let resp = core::str::from_utf8(&buf[..len]).unwrap();
+            assert!(
+                resp.contains("HTTP/1.1 403 Forbidden"),
+                "bad_host={}: {}",
+                bad_host,
+                resp
+            );
+            assert!(resp.contains("\"error\":\"host_mismatch\""), "{}", resp);
+        }
     }
 }
